@@ -504,11 +504,21 @@ def start_tray(root, ds, stop):
     def pause_text(item):
         return "▶ 恢复悬停预览" if PAUSED.is_set() else "⏸ 暂停悬停预览"
 
+    def on_diag(icon, item=None):
+        def work():
+            try:
+                out_dir = run_diag()
+                os.startfile(out_dir)
+            except Exception as e:
+                log("diag error", repr(e))
+        threading.Thread(target=work, daemon=True).start()
+
     menu = pystray.Menu(
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(pause_text, on_toggle),
         pystray.MenuItem("设置…", on_settings, default=True),
+        pystray.MenuItem("诊断（导出窗口截图）", on_diag),
         pystray.MenuItem("打开数据目录", lambda icon, item: os.startfile(runtime.DATA_DIR)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出", on_quit),
@@ -766,9 +776,74 @@ def run_settings_preview():
     root.mainloop()
 
 
+def run_diag():
+    """导出诊断信息：窗口列表/DPI/几何、整窗截图、裁剪带与 OCR 结果 → data/diag/。"""
+    import traceback
+    out_dir = os.path.join(runtime.DATA_DIR, "diag")
+    os.makedirs(out_dir, exist_ok=True)
+    lines = []
+
+    def P(*a):
+        lines.append(" ".join(str(x) for x in a))
+
+    try:
+        P("time:", time.strftime("%Y-%m-%d %H:%M:%S"), "frozen:", runtime.FROZEN)
+        P("screen:", win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1))
+        pids = wu.wxwork_pids()
+        P("wxwork pids:", sorted(pids))
+        for w in wu.visible_windows(pids):
+            P("  win:", hex(w["hwnd"]), w["cls"], w["rect"])
+        main = wu.find_main()
+        if not main:
+            P("NO MAIN WINDOW (need visible class WeWorkWindow, >500x400)")
+        else:
+            l, t, r, b = main["rect"]
+            dpi = ctypes.windll.user32.GetDpiForWindow(main["hwnd"])
+            geom = list_geom(main["hwnd"])
+            P("main:", hex(main["hwnd"]), main["cls"], main["rect"], "size", r - l, b - t, "dpi", dpi, "scale", dpi / 96.0)
+            P("geom:", geom)
+            shot = wu.printwindow(main["hwnd"])
+            P("printwindow:", None if shot is None else shot.size)
+            if shot is not None:
+                shot.save(os.path.join(out_dir, "window.png"))
+                for frac in (0.25, 0.45, 0.65):
+                    cy = int((b - t) * frac)
+                    cx = (geom["x0"] + geom["x1"]) // 2
+                    by0, by1 = max(geom["top"], cy - geom["band"]), min(b - t - 2, cy + geom["band"])
+                    band = shot.crop((geom["x0"], by0, min(geom["x1"], shot.width - 4), by1))
+                    band.save(os.path.join(out_dir, f"band_{int(frac * 100)}.png"))
+                    try:
+                        boxes = [{k: (round(v) if isinstance(v, float) else v) for k, v in bx.items()} for bx in ocr_boxes(band)]
+                        P(f"boxes@{int(frac * 100)} (cy={cy}):", boxes)
+                    except Exception as e:
+                        P("ocr error", repr(e))
+                    try:
+                        P(f"analyze_row(cy={cy}):", analyze_row(main, cx, cy))
+                    except Exception as e:
+                        P("analyze_row error", repr(e))
+                found = []
+                for cy in range(max(geom["top"], 40), b - t - 20, 40):
+                    try:
+                        rw = analyze_row(main, (geom["x0"] + geom["x1"]) // 2, cy)
+                    except Exception:
+                        rw = None
+                    if rw:
+                        found.append((cy, rw["name"], rw["unread"]))
+                P("sweep rows found:", found)
+    except Exception:
+        P(traceback.format_exc())
+    with open(os.path.join(out_dir, "report.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    log("diag written:", out_dir)
+    return out_dir
+
+
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--probe":
         run_probe(sys.argv[2])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "--diag":
+        print(run_diag())
         return
     if len(sys.argv) >= 3 and sys.argv[1] == "--demo-name":
         run_demo_name(sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 6)

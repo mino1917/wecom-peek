@@ -84,7 +84,7 @@ WeCom PC 4.1.28, Windows 11, message.db 1,624,213 rows / 1.1 GB.
 
 ### Option 1: Download the exe (recommended for regular users)
 
-Go to [Releases](../../releases) and download the latest asset (currently `WeComPeek-v0.1.0-win-x64.zip`). Extract it to a **writable folder** (Desktop or any drive), then double-click `WeComPeek.exe`.
+Go to [Releases](../../releases) and download the latest asset (currently `WeComPeek-v0.1.1-win-x64.zip`). Extract it to a **writable folder** (Desktop or any drive), then double-click `WeComPeek.exe`.
 
 - First run takes ~1–2 minutes (acquire key → decrypt DB → build index). The tray menu shows progress and turns to "运行中" (running) when ready
 - Requires WeCom PC to be running and logged in
@@ -141,6 +141,9 @@ Images, stickers, files and voice messages appear as type placeholders such as `
 
 **Why does a conversation sometimes fail to match?**
 Truncated names, special suffixes or occasional OCR misreads can cause misses. The card then says so and falls back to showing the list preview line.
+
+**Hover does nothing at all — what now?**
+First check the first line ("status") of the tray right-click menu: it should say `运行中` (running). The first run takes ~1–2 minutes to acquire the key, decrypt and index, and shows no message bodies during that time. If the status is `运行中` but no card appears: right-click the tray icon → "诊断（导出窗口截图）" (Diagnose). The app writes `report.txt` (window geometry, DPI, OCR results) and `window.png` (full-window screenshot, which may contain your chat list) to `data\diag\`; attach both to an issue. The usual cause is a display-scaling factor, WeCom version or sidebar width that differs from the tested 150% layout.
 
 ## Disclaimer
 
