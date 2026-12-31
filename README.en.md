@@ -64,7 +64,7 @@ Key design points:
 2. **Key acquisition** — on first run, the 16-byte raw key is located in the memory of `WXWork.exe` and verified against page 1 ciphertext ([`app/keyfind.py`](app/keyfind.py)). It is then cached in `data/key_store.json` and process memory is never read again.
 3. **Incremental sync** — `message.db` has ~1.6M rows / 1.1 GB, so the background thread never scans the message body table. It only decrypts the small `session.db` for unread state, patches new `message.db-wal` frames onto the local plaintext copy, and maintains a sidecar index `(conversation_id, server_id) → message_id` ([`app/dbsource.py`](app/dbsource.py)).
 4. **On-demand bodies** — only after the mouse dwells on the same conversation does it query the index once and fetch bodies by primary key, returning in milliseconds.
-5. **Row recognition** — it captures only the main WeCom window and OCRs a ~±58 px band around the cursor (trimmed RapidOCR detector, ~0.11 s), detects unread badges via red connected components, and matches names with progressive normalization (suffix tags, parentheses, prefix, similarity).
+5. **Row recognition** — no hard-coded UI coordinates. Each capture first auto-detects the two full-height vertical dividers between "nav rail | conversation list | chat pane", then OCRs only a horizontal strip inside the list column around the cursor (~±62 px × scale, ~0.1 s). Boxes are clustered into rows vertically; the row nearest the cursor is taken, and its first line (the conversation name) is fuzzy-matched against the local conversation table (suffix/parenthesis stripping, prefix, similarity). Unread state and counts come straight from the DB table `unread_conversation_table`, not from red-pixel detection. The scale factor is derived from the list column width (240 × scale), so 100% / 125% / 150% scaling and sidebar-width differences between WeCom versions all adapt automatically.
 
 ## Performance (measured)
 
@@ -84,7 +84,7 @@ WeCom PC 4.1.28, Windows 11, message.db 1,624,213 rows / 1.1 GB.
 
 ### Option 1: Download the exe (recommended for regular users)
 
-Go to [Releases](../../releases) and download the latest asset (currently `WeComPeek-v0.1.1-win-x64.zip`). Extract it to a **writable folder** (Desktop or any drive), then double-click `WeComPeek.exe`.
+Go to [Releases](../../releases) and download the latest asset (currently `WeComPeek-v0.1.2-win-x64.zip`). Extract it to a **writable folder** (Desktop or any drive), then double-click `WeComPeek.exe`.
 
 - First run takes ~1–2 minutes (acquire key → decrypt DB → build index). The tray menu shows progress and turns to "运行中" (running) when ready
 - Requires WeCom PC to be running and logged in

@@ -40,22 +40,39 @@ latest_lock = threading.Lock()
 PAUSED = threading.Event()
 
 
-# ---------------- 会话列表区域几何（按窗口 DPI 换算；逻辑基准值来自 150% 缩放实测） ----------------
+# ---------------- 悬停识别（只认鼠标附近这一行的会话名，状态/正文全部来自本地库） ----------------
 
-def list_geom(hwnd):
-    try:
-        dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) or 96
-    except Exception:
-        dpi = 96
-    s = dpi / 96.0
-    return dict(
-        x0=int(round(48.67 * s)), x1=int(round(315.33 * s)), top=int(round(78.67 * s)),
-        band=int(round(38.67 * s)), left_lo=int(round(63.33 * s)), left_hi=int(round(96.67 * s)),
-        right_min=int(round(166.67 * s)), badge_x_min=int(round(48.0 * s)), badge_min=int(round(9.33 * s)),
-    )
+def detect_list_bounds(shot):
+    """从整窗截图探测会话列表列（导航栏 | 列表 | 聊天区 的两条贯穿全高的分隔线）。
 
+    返回 (x0, x1, scale)，scale = 列表列宽 / 240（实测两版界面：150% 时 360px、100% 时 240px 宽）；探测失败返回 None。
+    """
+    a = np.asarray(shot.convert("RGB")).astype(np.int16)
+    h, w, _ = a.shape
+    if h < 200 or w < 500:
+        return None
+    y0, y1 = int(h * 0.25), int(h * 0.92)
+    seg = a[y0:y1]
+    diff = np.abs(np.diff(seg, axis=1)).sum(axis=2)
+    score = (diff > 12).mean(axis=0)
+    lines = []
+    for c in np.nonzero(score > 0.85)[0].tolist():
+        if lines and c - lines[-1][-1] <= 3:
+            lines[-1].append(c)
+        else:
+            lines.append([c])
+    centers = [int(round(sum(l) / len(l))) + 1 for l in lines]
+    for i, c1 in enumerate(centers):
+        if not (0.02 * w <= c1 <= 0.25 * w):
+            continue
+        for c2 in centers[i + 1:]:
+            width = c2 - c1
+            if 140 <= width <= 600 and c2 <= 0.5 * w:
+                scale = width / 240.0
+                if 0.8 <= scale <= 2.5:
+                    return c1 + 1, c2 - 1, scale
+    return None
 
-# ---------------- 行识别（OCR 仅用于认出鼠标下的会话名） ----------------
 
 _engines = {}
 
@@ -84,101 +101,98 @@ def ocr_boxes(img, use_det=True):
     return [b for b in out if b["text"]]
 
 
-def red_clusters(img):
-    a = np.array(img.convert("RGB")).astype(int)
-    r, g, b = a[:, :, 0], a[:, :, 1], a[:, :, 2]
-    mask = (r > 185) & (g < 115) & (b < 115)
-    h, w = mask.shape
-    seen = np.zeros_like(mask)
+def analyze_strip(shot, cy_win, win_h, scale, lx0, lx1):
+    """OCR 列表列内、光标所在高度的一条横带：返回带内文字块（窗口坐标）。
+
+    行内哪段文字是会话名不靠位置猜，而是拿文字去和本地会话表匹配；未读状态也来自数据库。
+    """
+    bh = int(round(62 * scale))
+    bx0, bx1 = max(0, lx0), min(lx1, shot.width - 2)
+    by0, by1 = max(0, cy_win - bh), min(win_h, cy_win + bh)
+    if bx1 - bx0 < 60 or by1 - by0 < 24:
+        return None
+    band = shot.crop((bx0, by0, bx1, by1))
+    boxes = ocr_boxes(band)
     out = []
-    ys, xs = np.nonzero(mask)
-    for sy, sx in zip(ys.tolist(), xs.tolist()):
-        if seen[sy, sx]:
-            continue
-        stack = [(sx, sy)]
-        seen[sy, sx] = True
-        pts = []
-        while stack:
-            x, y = stack.pop()
-            pts.append((x, y))
-            for nx in range(max(0, x - 2), min(w, x + 3)):
-                for ny in range(max(0, y - 2), min(h, y + 3)):
-                    if mask[ny, nx] and not seen[ny, nx]:
-                        seen[ny, nx] = True
-                        stack.append((nx, ny))
-        if len(pts) < 40:
-            continue
-        px = [p[0] for p in pts]
-        py = [p[1] for p in pts]
-        out.append((min(px), min(py), max(px), max(py), len(pts)))
-    return out
-
-
-def read_badge(img, box):
-    x0, y0, x1, y1, _ = box
-    crop = img.crop((max(0, x0 - 2), max(0, y0 - 2), x1 + 3, y1 + 3))
-    crop = crop.resize((crop.width * 5, crop.height * 5), Image.LANCZOS)
-    try:
-        r = ocr_boxes(crop, use_det=False)
-        return (r[0]["text"] if r else "").replace(" ", "")
-    except Exception:
-        return ""
+    for bx in boxes:
+        out.append(dict(text=bx["text"], x0=bx0 + bx["x0"], y0=by0 + bx["y0"], y1=by0 + bx["y1"],
+                        cy=by0 + (bx["y0"] + bx["y1"]) / 2.0))
+    return dict(boxes=out, cursor_cy=cy_win, scale=scale, geom=dict(x1=lx1))
 
 
 def analyze_row(main, cx_win, cy_win):
     l, t, r, b = main["rect"]
-    h = b - t
-    geom = list_geom(main["hwnd"])
+    win_w, win_h = r - l, b - t
     shot = wu.printwindow(main["hwnd"])
     if shot is None:
         return None
-    bx0, bx1 = geom["x0"], min(geom["x1"], shot.width - 4)
-    by0, by1 = max(geom["top"], cy_win - geom["band"]), min(h - 2, cy_win + geom["band"])
-    if by1 - by0 < 30:
+    bounds = detect_list_bounds(shot)
+    if bounds is not None:
+        lx0, lx1, scale = bounds
+    else:
+        lx0, lx1 = int(win_w * 0.06), int(win_w * 0.30)
+        try:
+            scale = (ctypes.windll.user32.GetDpiForWindow(main["hwnd"]) or 96) / 96.0
+        except Exception:
+            scale = 1.0
+    if not (lx0 - 4 <= cx_win <= lx1 + 4):
         return None
-    band = shot.crop((bx0, by0, bx1, by1))
-    boxes = ocr_boxes(band)
-    left = sorted([x for x in boxes if geom["left_lo"] <= x["x0"] <= geom["left_hi"]], key=lambda x: x["y0"])
-    right = [x for x in boxes if x["x0"] >= geom["right_min"]]
-    rows = []
-    for b_ in left:
-        if rows and (b_["y0"] - rows[-1]["lines"][-1]["y1"]) < 20:
-            rows[-1]["lines"].append(b_)
+    return analyze_strip(shot, cy_win, win_h, scale, lx0, lx1)
+
+
+def interpret_boxes(strip, ds):
+    """在一横带的 OCR 结果里找出光标所在的会话行。
+
+    1. 按纵向聚成行，取离光标纵向最近的一行；
+    2. 行内只认第一行文字（会话名，预览行在下面），拿去和本地会话表匹配，匹配上的就是会话名；
+    3. 未读状态/未读数由数据库给出，不依赖红点像素。
+    """
+    boxes = strip.get("boxes") or []
+    if not boxes:
+        return None
+    s = strip["scale"]
+    gap = max(6, int(round(10 * s)))
+    clusters = []
+    for b in sorted(boxes, key=lambda x: x["y0"]):
+        if clusters and b["y0"] <= clusters[-1]["maxy"] + gap:
+            clusters[-1]["boxes"].append(b)
+            clusters[-1]["maxy"] = max(clusters[-1]["maxy"], b["y1"])
         else:
-            rows.append(dict(lines=[b_]))
-    for row in rows:
-        lines = row["lines"]
-        wy0, wy1 = by0 + lines[0]["y0"], by0 + lines[-1]["y1"]
-        row["name"] = lines[0]["text"]
-        row["preview"] = " ".join(x["text"] for x in lines[1:]) if len(lines) > 1 else ""
-        row["time"] = ""
-        for tb in right:
-            yc = by0 + (tb["y0"] + tb["y1"]) / 2
-            if wy0 - 8 <= yc <= wy1 + 8:
-                row["time"] = (row["time"] + " " + tb["text"]).strip()
-        row["top"] = wy0 - 18
-        row["bottom"] = wy1 + 18
-        row["valid"] = len(lines) >= 2 or bool(row["time"])
-        row["unread"] = False
-        row["badge"] = ""
-    for cl in red_clusters(band):
-        x0, y0, x1, y1, _ = cl
-        if x0 < geom["badge_x_min"] or (x1 - x0) < geom["badge_min"] or (y1 - y0) < geom["badge_min"]:
-            continue
-        yc = by0 + (y0 + y1) / 2
-        for row in rows:
-            if row["top"] - 4 <= yc <= row["top"] + 40:
-                row["unread"] = True
-                row["badge"] = row["badge"] or read_badge(band, cl)
-    best = None
-    for row in rows:
-        if row["valid"] and row["top"] <= cy_win <= row["bottom"]:
-            if best is None or abs((row["top"] + row["bottom"]) / 2 - cy_win) < abs((best["top"] + best["bottom"]) / 2 - cy_win):
-                best = row
-    if best is None:
+            clusters.append(dict(boxes=[b], miny=b["y0"], maxy=b["y1"]))
+    cur = strip["cursor_cy"]
+
+    def vdist(c):
+        if c["miny"] <= cur <= c["maxy"]:
+            return 0.0
+        return min(abs(cur - c["miny"]), abs(cur - c["maxy"]))
+
+    c = min(clusters, key=vdist)
+    if vdist(c) > int(round(34 * s)):
         return None
-    return dict(name=best["name"], preview=best["preview"], time=best["time"],
-                unread=best["unread"], badge=best["badge"], top=best["top"], bottom=best["bottom"])
+    top_line = c["miny"] + 0.5 * (c["maxy"] - c["miny"])
+    name_candidates = [b for b in c["boxes"] if b["y0"] <= top_line]
+    best = None
+    for b in name_candidates:
+        info, score = ds.lookup_scored(b["text"])
+        if not info:
+            continue
+        penalty = 1 if ("：" in b["text"] or ":" in b["text"]) else 0  # 带冒号的多半是预览行
+        key = (score + penalty, abs(b["cy"] - cur))
+        if best is None or key < best[0]:
+            best = (key, b, info)
+    if best is not None:
+        _, name_box, info = best
+        name = info["name"]
+    else:
+        if len(c["boxes"]) < 2:
+            return None  # 单行文字又匹配不上会话表，多半是“展开置顶”之类的分隔/提示行，不弹卡片
+        name_box = min(name_candidates, key=lambda b: abs(b["cy"] - cur))
+        info = None
+        name = name_box["text"]
+    below = sorted([b for b in c["boxes"] if b is not name_box and b["y0"] >= name_box["y1"] - 6], key=lambda x: x["x0"])
+    preview = " ".join(b["text"] for b in below).strip()
+    return dict(name=name, preview=preview, time="", unread=bool(info and info["is_unread"]),
+                badge="", _info=info)
 
 
 def hover_worker(stop):
@@ -201,12 +215,12 @@ def hover_worker(stop):
                 stop.wait(0.12)
                 continue
             l, t, r, b = main["rect"]
-            geom = list_geom(main["hwnd"])
             cx, cy = win32api.GetCursorPos()
-            in_list = (l + geom["x0"] <= cx <= l + geom["x1"]) and (t + geom["top"] <= cy <= b - 2)
-            row = analyze_row(main, cx - l, cy - t) if in_list else None
+            # 粗筛：光标在窗口左侧且在标题区下方；精确的列表列边界由截图自动探测
+            in_left = (l <= cx <= l + int((r - l) * 0.45)) and (t + 36 <= cy <= b - 2)
+            row = analyze_row(main, cx - l, cy - t) if in_left else None
             if row:
-                row.update(ts=time.time(), cx=cx, cy=cy, main=main["rect"], geom=geom)
+                row.update(ts=time.time(), cx=cx, cy=cy, main=main["rect"])
             with latest_lock:
                 latest_row["row"] = row
             stop.wait(0.10 if row else 0.12)
@@ -575,10 +589,13 @@ def run_app():
             with latest_lock:
                 row = latest_row["row"]
             r = card.rect()
-            if r and r[0] <= x <= r[2] and r[1] <= y <= r[3]:
+            on_card = bool(r and r[0] <= x <= r[2] and r[1] <= y <= r[3])
+            interp = interpret_boxes(row, ds) if (row and not PAUSED.is_set() and not on_card) else None
+            if on_card:
                 pass  # 鼠标停在卡片上：保持显示
-            elif row and not PAUSED.is_set():
-                info = ds.lookup(row["name"])
+            elif interp is not None:
+                info = interp.pop("_info")
+                row.update(interp)
                 if info is None and st["last_info"] is not None and now - st["last_match_t"] < 1.2:
                     info = st["last_info"]  # OCR 偶发误读：沿用刚匹配到的会话
                 elif info is not None:
@@ -726,7 +743,7 @@ def run_demo_name(name, dur):
     preview = info["msgs"][-1]["text"][:40] if info["msgs"] else ""
     r = main["rect"]
     row = dict(name=name, preview=preview, time="", unread=True, badge="", top=0, bottom=0,
-               cx=r[0] + 250, cy=r[1] + 300, main=r, geom=list_geom(main["hwnd"]))
+               cx=r[0] + 250, cy=r[1] + 300, main=r, geom=dict(x1=int((r[2] - r[0]) * 0.30) - 12))
     print("matched:", info["name"], "unread:", info["unread"], "msgs:", len(info["msgs"]))
     _demo_show(row, info, ds, dur, snap_name="card_snap.png")
 
@@ -742,7 +759,8 @@ def run_demo(spec, dur):
     if not row:
         print("no row at", spec)
         return
-    row.update(cx=main["rect"][0] + xs, cy=main["rect"][1] + ys, main=main["rect"], geom=list_geom(main["hwnd"]))
+    row.update(cx=main["rect"][0] + xs, cy=main["rect"][1] + ys, main=main["rect"],
+               geom=dict(x1=int((main["rect"][2] - main["rect"][0]) * 0.30) - 12))
     info = ds.lookup(row["name"])
     if info and info["msgs"] is None and info["is_unread"]:
         ms = ds.get_messages(info["conv"])
@@ -798,38 +816,53 @@ def run_diag():
             P("NO MAIN WINDOW (need visible class WeWorkWindow, >500x400)")
         else:
             l, t, r, b = main["rect"]
+            win_w, win_h = r - l, b - t
             dpi = ctypes.windll.user32.GetDpiForWindow(main["hwnd"])
-            geom = list_geom(main["hwnd"])
-            P("main:", hex(main["hwnd"]), main["cls"], main["rect"], "size", r - l, b - t, "dpi", dpi, "scale", dpi / 96.0)
-            P("geom:", geom)
+            scale = (dpi or 96) / 96.0
+            P("main:", hex(main["hwnd"]), main["cls"], main["rect"], "size", win_w, win_h, "dpi", dpi, "scale", scale)
             shot = wu.printwindow(main["hwnd"])
             P("printwindow:", None if shot is None else shot.size)
             if shot is not None:
                 shot.save(os.path.join(out_dir, "window.png"))
-                for frac in (0.25, 0.45, 0.65):
-                    cy = int((b - t) * frac)
-                    cx = (geom["x0"] + geom["x1"]) // 2
-                    by0, by1 = max(geom["top"], cy - geom["band"]), min(b - t - 2, cy + geom["band"])
-                    band = shot.crop((geom["x0"], by0, min(geom["x1"], shot.width - 4), by1))
-                    band.save(os.path.join(out_dir, f"band_{int(frac * 100)}.png"))
-                    try:
-                        boxes = [{k: (round(v) if isinstance(v, float) else v) for k, v in bx.items()} for bx in ocr_boxes(band)]
-                        P(f"boxes@{int(frac * 100)} (cy={cy}):", boxes)
-                    except Exception as e:
-                        P("ocr error", repr(e))
-                    try:
-                        P(f"analyze_row(cy={cy}):", analyze_row(main, cx, cy))
-                    except Exception as e:
-                        P("analyze_row error", repr(e))
+                bounds = detect_list_bounds(shot)
+                P("detected list bounds (x0,x1,scale):", bounds)
+                if bounds is not None:
+                    lx0, lx1, scale = bounds
+                else:
+                    lx0, lx1 = int(win_w * 0.06), int(win_w * 0.30)
+                    P("fallback bounds:", (lx0, lx1, scale))
+                ds = None
+                try:
+                    ds = dbsource.DataSource(log)
+                    ds._cycle()
+                except Exception as e:
+                    P("ds error:", repr(e))
+                for frac in (0.2, 0.4, 0.6):
+                    cy = int(win_h * frac)
+                    strip = analyze_strip(shot, cy, win_h, scale, lx0, lx1)
+                    P(f"strip@{int(frac * 100)} (cy={cy}):", strip["boxes"] if strip else None)
+                    if strip and ds is not None:
+                        try:
+                            interp = interpret_boxes(strip, ds)
+                            if interp:
+                                interp.pop("_info", None)
+                            P(f"interpret@{int(frac * 100)}:", interp)
+                        except Exception as e:
+                            P("interpret error", repr(e))
                 found = []
-                for cy in range(max(geom["top"], 40), b - t - 20, 40):
-                    try:
-                        rw = analyze_row(main, (geom["x0"] + geom["x1"]) // 2, cy)
-                    except Exception:
-                        rw = None
-                    if rw:
-                        found.append((cy, rw["name"], rw["unread"]))
-                P("sweep rows found:", found)
+                if ds is not None:
+                    step = max(12, int(round(16 * scale)))
+                    for cy in range(int(50 * scale), win_h - 16, step):
+                        try:
+                            strip = analyze_strip(shot, cy, win_h, scale, lx0, lx1)
+                            ip = interpret_boxes(strip, ds) if strip else None
+                        except Exception:
+                            ip = None
+                        if ip and ip["_info"] is not None:
+                            item = (cy, ip["name"], ip["unread"])
+                            if not found or found[-1][1] != item[1]:
+                                found.append(item)
+                    P("sweep matched rows:", found)
     except Exception:
         P(traceback.format_exc())
     with open(os.path.join(out_dir, "report.txt"), "w", encoding="utf-8") as f:

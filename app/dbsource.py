@@ -539,9 +539,14 @@ class DataSource:
 
     # ---------- 查询（供悬停卡片调用） ----------
     def lookup(self, ocr_name):
+        info, _ = self.lookup_scored(ocr_name)
+        return info
+
+    def lookup_scored(self, ocr_name):
+        """把一段 OCR 文本匹配到本地会话名。返回 (info 或 None, score)；score 越小越可信：0 完全一致 / 1 去括号一致 / 2 前缀 / 3 相似度。"""
         k = _norm(ocr_name)
         if not k:
-            return None
+            return None, None
         with self.lock:
             names = dict(self._conv_names)
             unread = dict(self.unread)
@@ -549,7 +554,7 @@ class DataSource:
             status = self.status
             ready = self.account is not None
         if not names:
-            return None
+            return None, None
 
         def rank(cid):
             u = unread.get(cid)
@@ -568,15 +573,16 @@ class DataSource:
             return None
 
         scored = [(s, cid) for cid, nm in names.items() if (s := score(nm)) is not None]
-        cands = [cid for _, cid in sorted(scored, key=lambda t: (t[0], rank(t[1])))]
+        cands = [(s, cid) for s, cid in sorted(scored, key=lambda t: (t[0], rank(t[1])))]
         if not cands and len(k) >= 4:
             pool = {_norm(nm): cid for cid, nm in names.items()}
             close = difflib.get_close_matches(k, list(pool), n=1, cutoff=0.78)
             if close:
-                cands = [pool[close[0]]]
+                cands = [(3, pool[close[0]])]
         if not cands:
-            return None
-        cid = cands[0]
+            return None, None
+        sc, cid = cands[0]
         u = unread.get(cid)
-        return dict(conv=cid, name=names[cid], unread=u["count"] if u else 0,
+        info = dict(conv=cid, name=names[cid], unread=u["count"] if u else 0,
                     msgs=msgs_cache.get(cid) if u else [], is_unread=bool(u), ready=ready, status=status)
+        return info, sc
