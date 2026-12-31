@@ -82,7 +82,7 @@ flowchart LR
 
 ### 方式一：下载 exe（推荐给普通用户）
 
-到 [Releases](../../releases) 下载 `WeComPeek-分发包.zip`，解压到**可写目录**（桌面、D 盘都行），双击 `WeComPeek.exe`。
+到 [Releases](../../releases) 下载最新附件（当前为 `WeComPeek-v0.1.0-win-x64.zip`），解压到**可写目录**（桌面、D 盘都行），双击 `WeComPeek.exe`。
 
 - 首次运行约 1–2 分钟（取密钥 → 解密消息库 → 建索引），托盘菜单里能看到进度，完成后变为「运行中」
 - 需要企业微信 PC 版已登录运行
