@@ -2,6 +2,7 @@
 import ctypes
 import os
 import re
+import time
 
 import psutil
 import win32gui
@@ -26,8 +27,16 @@ IGNORE_CLASSES = {
 }
 
 
+_pids_cache = {"t": 0.0, "pids": set()}
+
+
 def wxwork_pids():
-    return {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "wxwork.exe"}
+    """WXWork.exe 的 PID 集合；缓存 3 秒（psutil 全进程扫描约 60ms/次，不宜每帧调用）。"""
+    now = time.time()
+    if now - _pids_cache["t"] > 3.0:
+        _pids_cache["pids"] = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "wxwork.exe"}
+        _pids_cache["t"] = now
+    return set(_pids_cache["pids"])
 
 
 def visible_windows(pids):

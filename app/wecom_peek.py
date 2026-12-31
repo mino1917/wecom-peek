@@ -101,12 +101,27 @@ def ocr_boxes(img, use_det=True):
     return [b for b in out if b["text"]]
 
 
+_bounds_cache = {}
+
+
+def get_list_bounds(hwnd, shot, win_w, win_h):
+    """带缓存的列表列探测：同一窗口尺寸下每 3 秒最多真正做一次分隔线检测（约 35–60ms，其余时刻 0ms）。"""
+    key = (win_w, win_h)
+    now = time.time()
+    ent = _bounds_cache.get(hwnd)
+    if ent and ent[0] == key and now - ent[1] < 3.0:
+        return ent[2]
+    b = detect_list_bounds(shot)
+    _bounds_cache[hwnd] = (key, now, b)
+    return b
+
+
 def analyze_strip(shot, cy_win, win_h, scale, lx0, lx1):
     """OCR 列表列内、光标所在高度的一条横带：返回带内文字块（窗口坐标）。
 
     行内哪段文字是会话名不靠位置猜，而是拿文字去和本地会话表匹配；未读状态也来自数据库。
     """
-    bh = int(round(62 * scale))
+    bh = int(round(56 * scale))
     bx0, bx1 = max(0, lx0), min(lx1, shot.width - 2)
     by0, by1 = max(0, cy_win - bh), min(win_h, cy_win + bh)
     if bx1 - bx0 < 60 or by1 - by0 < 24:
@@ -120,13 +135,14 @@ def analyze_strip(shot, cy_win, win_h, scale, lx0, lx1):
     return dict(boxes=out, cursor_cy=cy_win, scale=scale, geom=dict(x1=lx1))
 
 
-def analyze_row(main, cx_win, cy_win):
+def analyze_row(main, cx_win, cy_win, shot=None):
     l, t, r, b = main["rect"]
     win_w, win_h = r - l, b - t
-    shot = wu.printwindow(main["hwnd"])
+    if shot is None:
+        shot = wu.printwindow(main["hwnd"])
     if shot is None:
         return None
-    bounds = detect_list_bounds(shot)
+    bounds = get_list_bounds(main["hwnd"], shot, win_w, win_h)
     if bounds is not None:
         lx0, lx1, scale = bounds
     else:
@@ -195,35 +211,110 @@ def interpret_boxes(strip, ds):
                 badge="", _info=info)
 
 
+def _band_fp(shot, cy_win, win_h, scale, lx0, lx1):
+    """光标周边横带的轻量指纹（灰度字节哈希），用来判断列表内容有没有变化，避免反复 OCR。"""
+    bh = int(round(56 * scale))
+    bx0, bx1 = max(0, lx0), min(lx1, shot.width)
+    by0, by1 = max(0, cy_win - bh), min(win_h, cy_win + bh)
+    if bx1 - bx0 < 60 or by1 - by0 < 24:
+        return None
+    return hash(shot.crop((bx0, by0, bx1, by1)).convert("L").tobytes())
+
+
+def _fallback_bounds(main, win_w):
+    lx0, lx1 = int(win_w * 0.06), int(win_w * 0.30)
+    try:
+        scale = (ctypes.windll.user32.GetDpiForWindow(main["hwnd"]) or 96) / 96.0
+    except Exception:
+        scale = 1.0
+    return lx0, lx1, scale
+
+
+def _column_bounds(main, shot, win_w, win_h):
+    bounds = get_list_bounds(main["hwnd"], shot, win_w, win_h)
+    return bounds if bounds is not None else _fallback_bounds(main, win_w)
+
+
 def hover_worker(stop):
     try:
         ocr_boxes(Image.new("RGB", (64, 32), "white"))  # warm up OCR
     except Exception:
         pass
+    last_pos = None
+    still_since = 0.0
+    last_ocr_t = 0.0
+    last_poll_t = 0.0
+    last_fp = None
+    cached = None
     while not stop.is_set():
         try:
             if PAUSED.is_set():
                 with latest_lock:
                     latest_row["row"] = None
+                last_pos = None
+                stop.wait(0.15)
+                continue
+            fg = win32gui.GetForegroundWindow()
+            fg_is_wx = False
+            if fg:
+                try:
+                    root = win32gui.GetAncestor(fg, 3) or fg
+                    fg_is_wx = win32gui.GetClassName(root) == "WeWorkWindow"
+                except Exception:
+                    pass
+            if not fg_is_wx:
+                with latest_lock:
+                    latest_row["row"] = None
+                last_pos = None
                 stop.wait(0.15)
                 continue
             main = wu.find_main()
-            fg = win32gui.GetForegroundWindow() if main else 0
             if not main or not wu.is_foreground_wecom(fg, main["hwnd"]):
                 with latest_lock:
                     latest_row["row"] = None
+                last_pos = None
                 stop.wait(0.12)
                 continue
             l, t, r, b = main["rect"]
             cx, cy = win32api.GetCursorPos()
-            # 粗筛：光标在窗口左侧且在标题区下方；精确的列表列边界由截图自动探测
-            in_left = (l <= cx <= l + int((r - l) * 0.45)) and (t + 36 <= cy <= b - 2)
-            row = analyze_row(main, cx - l, cy - t) if in_left else None
-            if row:
-                row.update(ts=time.time(), cx=cx, cy=cy, main=main["rect"])
+            now = time.time()
+            if last_pos is None or abs(cx - last_pos[0]) > 1 or abs(cy - last_pos[1]) > 1:
+                # 鼠标在动：不做截屏、不做 OCR
+                last_pos = (cx, cy)
+                still_since = now
+                cached = None
+                last_fp = None
+                with latest_lock:
+                    latest_row["row"] = None
+                stop.wait(0.06)
+                continue
+            if now - still_since < 0.12 or now - last_poll_t < 0.22:
+                with latest_lock:
+                    latest_row["row"] = cached
+                stop.wait(0.04)
+                continue
+            # 光标停稳：每 0.22s 截一次图，只比横带像素指纹；指纹变了或保底 2.5s 才重新 OCR
+            last_poll_t = now
+            win_w, win_h = r - l, b - t
+            shot = wu.printwindow(main["hwnd"])
+            fp = None
+            in_left = False
+            if shot is not None:
+                lx0, lx1, sc = _column_bounds(main, shot, win_w, win_h)
+                in_left = (l <= cx <= l + int(win_w * 0.45)) and (t + 36 <= cy <= b - 2)
+                fp = _band_fp(shot, cy - t, win_h, sc, lx0, lx1) if in_left else None
+            if fp is None:
+                cached = None
+                last_fp = None
+            elif fp != last_fp or now - last_ocr_t >= 2.5:
+                cached = analyze_row(main, cx - l, cy - t, shot=shot)
+                last_ocr_t = time.time()
+                last_fp = fp
+                if cached:
+                    cached.update(ts=now, cx=cx, cy=cy, main=main["rect"])
             with latest_lock:
-                latest_row["row"] = row
-            stop.wait(0.10 if row else 0.12)
+                latest_row["row"] = cached
+            stop.wait(0.05)
         except Exception as e:
             log("hover_worker error", repr(e))
             stop.wait(0.4)

@@ -74,11 +74,13 @@ WeCom PC 4.1.28, Windows 11, message.db 1,624,213 rows / 1.1 GB.
 | --- | --- |
 | First full decrypt of message.db baseline | ≈ 14–46 s (depends on whether WeCom is checkpointing) |
 | First sidecar index build (1.62M rows) | ≈ 18–34 s |
-| Subsequent launches | a few seconds |
-| Idle background refresh | 0.2 ms per cycle |
-| Hover row detection (capture + OCR) | ≈ 110 ms |
+| Subsequent launches | a few seconds (if WeCom has just checkpointed, the baseline is rebuilt in the background in ~15–70 s; old data stays usable) |
+| Idle CPU (not hovering) | ≈ 0.5% of one core (138 MB RAM) |
+| Mouse moving across the list | no capture, no OCR (0 runs) |
+| One recognition after the cursor settles (capture + cached dividers + strip OCR + name match) | ≈ 0.2–0.35 s, once per stop |
+| Refresh while resting on a row | every 0.22 s only a capture + pixel fingerprint (~15 ms); OCR re-runs only when the strip changes or every 2.5 s |
 | On-demand unread body fetch | 4.3 ms avg, 28 ms worst |
-| Resident memory | ≈ 150–180 MB |
+| Resident memory | ≈ 140 MB |
 
 ## Quick start
 

@@ -319,8 +319,16 @@ class DataSource:
         main = wu.find_main()
         if not main:
             self._set_status("未找到企业微信窗口")
+            self._acct_cache = None
             return
-        acct, data_dir = wu.account_for_pid(main["pid"])
+        # 枚举进程打开的文件（psutil open_files）约 0.4s/次，按 PID 缓存 30 秒，避免每 0.5s 重复扫
+        now = time.time()
+        ent = getattr(self, "_acct_cache", None)
+        if ent and ent[0] == main["pid"] and now - ent[1] < 30.0:
+            acct, data_dir = ent[2], ent[3]
+        else:
+            acct, data_dir = wu.account_for_pid(main["pid"])
+            self._acct_cache = (main["pid"], now, acct, data_dir) if acct else None
         if not acct:
             self._set_status("未识别到企业微信账号数据目录")
             return
