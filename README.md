@@ -2,13 +2,15 @@
 
 > 鼠标停在未读会话上，**不点开、不触发已读**，就能先看完未读消息正文，再决定要不要进群。
 
+语言：**简体中文** | [English](README.en.md)
+
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-3B6CF6)
 ![python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![local only](https://img.shields.io/badge/data-100%25%20local-red)
 
 <p align="center">
-  <img src="docs/card_demo.png" alt="预览卡片（示例数据）" width="720">
+  <img src="docs/demo.gif" alt="悬停预览演示（假数据）" width="760">
 </p>
 
 ---
@@ -30,6 +32,8 @@
 - **支持打包**：一条命令打成免安装 exe（约 250MB，自带 OCR 模型和运行环境）
 
 ## 效果
+
+上面的动图是悬停预览的完整流程（假数据演示：悬停未读会话 → 加载正文 → 切到另一个会话 → 移开消失）。
 
 | 预览卡片（示例数据） | 设置窗口 |
 | --- | --- |
@@ -150,6 +154,8 @@ python scripts/build_exe.py
 ## English
 
 **WeCom Peek** is a Windows tray app for WeCom (WeChat Work) PC that previews unread messages on hover — without opening the conversation, so no read receipt is triggered. It OCRs only the hovered row to find the conversation, then reads the local encrypted message DB read-only and on demand. 100% local, no network, no injection. Tested on WeCom PC 4.1.28 / Windows 11. MIT license.
+
+Read the full English documentation in [README.en.md](README.en.md).
 
 ## License
 
